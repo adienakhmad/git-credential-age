@@ -1,0 +1,166 @@
+name: Publish release binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Testing the release workflow'
+        required: true
+        default: 'true'
+
+permissions:
+  attestations: write
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    name: Publish for ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        name:
+          - linux
+          - arm64-linux
+          - windows
+          - macos-arm64
+
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive_name: git-credential-age.tar.gz
+            asset_suffix: x86_64-linux.tar.gz
+
+          - name: arm64-linux
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            build_deps: >
+              gcc-aarch64-linux-gnu
+            cargo_config: |
+              [target.aarch64-unknown-linux-gnu]
+              linker = "aarch64-linux-gnu-gcc"
+            archive_name: git-credential-age.tar.gz
+            asset_suffix: arm64-linux.tar.gz
+
+          - name: windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_name: git-credential-age.zip
+            asset_suffix: x86_64-windows.zip
+
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive_name: git-credential-age.tar.gz
+            asset_suffix: arm64-darwin.tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        id: toolchain
+        with:
+          targets: ${{ matrix.target }}
+      - run: rustup override set ${{steps.toolchain.outputs.name}}
+
+      - name: Install linux build dependencies
+        run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
+        if: matrix.build_deps != ''
+
+      - name: Set up .cargo/config
+        run: |
+          mkdir -p .cargo
+          echo '${{ matrix.cargo_config }}' >.cargo/config.toml
+        if: matrix.cargo_config != ''
+
+      - name: cargo build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Create archive
+        run: |
+          mkdir -p release/git-credential-age
+          mv target/${{ matrix.target }}/release/git-credential-age release/git-credential-age/
+          tar czf ${{ matrix.archive_name }} -C release/ git-credential-age/
+        if: matrix.name != 'windows'
+
+      - name: Create archive [Windows]
+        run: |
+          mkdir -p release/git-credential-age
+          mv target/${{ matrix.target }}/release/git-credential-age.exe release/git-credential-age/
+          cd release/
+          7z.exe a ../${{ matrix.archive_name }} git-credential-age/
+        shell: bash
+        if: matrix.name == 'windows'
+
+      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: 'release/git-credential-age/*'
+
+      - name: Upload archive as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-credential-age-${{ matrix.asset_suffix }}
+          path: ${{ matrix.archive_name }}
+        if: github.event.inputs.test == 'true'
+
+      - name: Upload archive to release
+        uses: svenstaro/upload-release-action@2.9.0
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: ${{ matrix.archive_name }}
+          asset_name: git-credential-age-$tag-${{ matrix.asset_suffix }}
+          tag: ${{ github.ref }}
+          prerelease: true
+        if: github.event.inputs.test != 'true'
+
+  test:
+    name: Test git-credential-age-${{ matrix.asset_suffix }} on ${{ matrix.os }}
+    needs: build
+    if: github.event.inputs.test == 'true'
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux
+            archive_name: git-credential-age.tar.gz
+            asset_suffix: x86_64-linux.tar.gz
+
+          - os: windows-latest
+            name: windows
+            archive_name: git-credential-age.zip
+            asset_suffix: x86_64-windows.zip
+
+          - os: macos-latest
+            name: macos
+            archive_name: git-credential-age.tar.gz
+            asset_suffix: arm64-darwin.tar.gz
+
+    steps:
+      - name: Download archive
+        uses: actions/download-artifact@v4
+        with:
+          name: git-credential-age-${{ matrix.asset_suffix }}
+
+      - name: Extract archive
+        run: tar xzf ${{ matrix.archive_name }}
+        if: matrix.name != 'windows'
+
+      - name: Extract archive [Windows]
+        run: 7z.exe x ${{ matrix.archive_name }}
+        shell: bash
+        if: matrix.name == 'windows'
+
+      - name: Smoke test (init generates a key pair)
+        run: ./git-credential-age/git-credential-age init
+        if: matrix.name != 'windows'
+
+      - name: Smoke test (init generates a key pair) [Windows]
+        run: ./git-credential-age/git-credential-age.exe init
+        shell: bash
+        if: matrix.name == 'windows'
